@@ -2,17 +2,27 @@ name: Run X → Discord Bot
 
 on:
   schedule:
-    - cron: "0 23 * * *"  # 6 PM EST
+    # GitHub cron is UTC only: 6 PM EST, 7 PM EDT. Scheduling is best effort.
+    - cron: "0 23 * * *"
   workflow_dispatch:  # <-- this enables the manual "Run workflow" button
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x-to-discord
+  # The job mutates the cached watermark, so never cut a run short.
+  cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-latest
     environment: x-to-discord-env
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v5
 
       - name: Restore last_seen cache
         uses: actions/cache/restore@v4
@@ -23,9 +33,10 @@ jobs:
             last-seen-
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -38,6 +49,7 @@ jobs:
         run: python app.py
 
       - name: Save last_seen cache
+        if: always()
         uses: actions/cache/save@v4
         with:
           path: last_seen.txt
