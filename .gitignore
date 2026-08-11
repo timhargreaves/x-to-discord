@@ -17,6 +17,7 @@ Thumbs.db
 
 # Local state
 last_seen.txt
+last_seen.tmp
 
 # Secrets
 .env
