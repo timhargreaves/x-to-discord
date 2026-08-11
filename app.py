@@ -14,6 +14,10 @@ BEARER = os.getenv("X_BEARER_TOKEN")
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK")
 USER_ID = os.getenv("X_USER_ID")  # numeric ID of target account
 
+API_BASE = "https://api.twitter.com/2"
+HTTP_TIMEOUT = 15  # seconds, applied to connect and read
+MAX_RESULTS = 100  # API accepts 5..100
+
 if not all([BEARER, DISCORD_WEBHOOK, USER_ID]):
     raise RuntimeError("Missing required environment variables")
 
@@ -45,27 +49,61 @@ def set_last_seen(tweet_id):
         f.write(tweet_id)
 
 
-def get_tweets():
-    """Fetch recent tweets from the target user."""
-    url = f"https://api.twitter.com/2/users/{USER_ID}/tweets"
+class RateLimited(Exception):
+    """X asked us to back off; abandon this run without advancing state."""
+
+
+def _get_with_retry(url, headers, params, attempts=3):
+    """GET with bounded backoff on network errors and 5xx."""
+    last_error = None
+
+    for i in range(attempts):
+        try:
+            resp = requests.get(url, headers=headers, params=params,
+                                timeout=HTTP_TIMEOUT)
+        except requests.RequestException as e:
+            last_error = e
+            time.sleep(2 ** i)
+            continue
+
+        if resp.status_code == 429:
+            reset = resp.headers.get("x-rate-limit-reset", "unknown")
+            raise RateLimited(f"429 from X (x-rate-limit-reset={reset})")
+
+        if resp.status_code >= 500:
+            last_error = requests.HTTPError(f"{resp.status_code} {resp.text[:200]}")
+            time.sleep(2 ** i)
+            continue
+
+        if resp.status_code >= 400:
+            # The API explains the refusal in the body, so surface it.
+            raise requests.HTTPError(f"{resp.status_code} {resp.text[:300]}",
+                                     response=resp)
+
+        return resp
+
+    raise last_error
+
+
+def get_tweets(since_id=None, max_results=MAX_RESULTS):
+    """Fetch the target user's tweets newer than since_id."""
+    url = f"{API_BASE}/users/{USER_ID}/tweets"
     headers = {"Authorization": f"Bearer {BEARER}"}
     params = {
-        "max_results": 3,
-        "tweet.fields": "created_at"
+        "max_results": max_results,
+        "tweet.fields": "created_at,entities",
+        "exclude": "retweets,replies",
     }
-    
-    resp = requests.get(url, headers=headers, params=params)
-    if resp.status_code == 429:
-        print("Rate limit hit. Waiting 15 minutes before retrying once...", flush=True)
-        time.sleep(15 * 60)
-        
-        resp = requests.get(url, headers=headers, params=params)
-        if resp.status_code == 429:
-            print("Still rate limited after retry. Exiting.", flush=True)
-            return []
-    
-    resp.raise_for_status()
-    tweets = resp.json().get("data", [])
+    if since_id:  # since_id must be a real tweet ID, so omit it when unset
+        params["since_id"] = str(since_id)
+
+    resp = _get_with_retry(url, headers, params)
+    payload = resp.json()
+    tweets = payload.get("data", [])
+
+    if payload.get("meta", {}).get("result_count", 0) >= max_results:
+        print(f"Warning: filled the {max_results}-tweet page; older tweets in "
+              "this window were not fetched", flush=True)
 
     # Logging: Eastern Time timestamp + tweet ID + first 50 chars
     for t in tweets:
@@ -107,7 +145,12 @@ def main():
     last_seen_int = int(last_seen)
     max_seen = last_seen_int
 
-    tweets = get_tweets()
+    try:
+        tweets = get_tweets(since_id=last_seen_int)
+    except RateLimited as e:
+        # Leave last_seen untouched; since_id makes the next run resume here.
+        print(f"{e}. Skipping this run.", flush=True)
+        return
 
     # Sort tweets by ID so they are oldest → newest because X API doesn't guarantee order
     tweets.sort(key=lambda t: int(t["id"]))
