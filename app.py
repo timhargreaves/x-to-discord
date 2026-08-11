@@ -1,6 +1,8 @@
 import os
 import requests
+import sys
 import time
+from pathlib import Path
 from zoneinfo import ZoneInfo
 from datetime import datetime
 import re
@@ -17,37 +19,59 @@ USER_ID = os.getenv("X_USER_ID")  # numeric ID of target account
 API_BASE = "https://api.twitter.com/2"
 HTTP_TIMEOUT = 15  # seconds, applied to connect and read
 MAX_RESULTS = 100  # API accepts 5..100
+SEED_RESULTS = 5  # smallest page the API allows, used to seed the watermark
 DISCORD_LIMIT = 2000  # max characters in a webhook message
 
-if not all([BEARER, DISCORD_WEBHOOK, USER_ID]):
-    raise RuntimeError("Missing required environment variables")
+# Anchor to the script's directory so the bot runs from any working directory.
+BASE_DIR = Path(__file__).resolve().parent
+
+MISSING = [name for name, value in (
+    ("X_BEARER_TOKEN", BEARER),
+    ("DISCORD_WEBHOOK", DISCORD_WEBHOOK),
+    ("X_USER_ID", USER_ID),
+) if not value]
+if MISSING:
+    raise RuntimeError(f"Missing required environment variables: {', '.join(MISSING)}")
 
 # --- Keywords/regex filter ---
-KEYWORDS_FILE = "keywords.txt"
+KEYWORDS_FILE = BASE_DIR / "keywords.txt"
 
 def load_keywords():
-    """Read keywords from keywords.txt, one per line."""
-    if not os.path.exists(KEYWORDS_FILE):
+    """Read keywords from keywords.txt, one per line. '#' starts a comment."""
+    if not KEYWORDS_FILE.exists():
         raise RuntimeError(f"Keywords file {KEYWORDS_FILE} not found")
-    with open(KEYWORDS_FILE, "r") as f:
-        # strip whitespace, ignore empty lines
-        return [line.strip() for line in f if line.strip()]
+    lines = KEYWORDS_FILE.read_text(encoding="utf-8").splitlines()
+    return [s for s in (line.strip() for line in lines)
+            if s and not s.startswith("#")]
+
+def compile_keywords(keywords):
+    """Build a case-insensitive literal-substring matcher."""
+    if not keywords:
+        # An empty pattern matches every string, which would forward everything.
+        raise RuntimeError(f"No keywords configured in {KEYWORDS_FILE}")
+    return re.compile("|".join(re.escape(k) for k in keywords), re.IGNORECASE)
 
 KEYWORDS = load_keywords()
-REGEX = re.compile("|".join(KEYWORDS), re.IGNORECASE)
+REGEX = compile_keywords(KEYWORDS)
 
 # Track last seen tweet
-LAST_SEEN_FILE = "last_seen.txt"
+LAST_SEEN_FILE = BASE_DIR / "last_seen.txt"
 
 def get_last_seen():
-    if os.path.exists(LAST_SEEN_FILE):
-        with open(LAST_SEEN_FILE, "r") as f:
-            return f.read().strip()
-    return None
+    """Return the watermark tweet ID, or None if it is unset or unreadable."""
+    try:
+        raw = LAST_SEEN_FILE.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not raw.isdigit():
+        print(f"Unreadable state {raw[:50]!r}, treating as first run", flush=True)
+        return None
+    return int(raw)
 
 def set_last_seen(tweet_id):
-    with open(LAST_SEEN_FILE, "w") as f:
-        f.write(tweet_id)
+    tmp = LAST_SEEN_FILE.with_suffix(".tmp")
+    tmp.write_text(str(tweet_id))
+    os.replace(tmp, LAST_SEEN_FILE)
 
 
 class RateLimited(Exception):
@@ -175,20 +199,33 @@ def post_to_discord(message):
     return False
 
 
-def main():
-    last_seen = get_last_seen()
-    if last_seen is None:
-        last_seen = "0"
+def seed_last_seen():
+    """Set the watermark to the newest tweet without posting anything."""
+    tweets = get_tweets(max_results=SEED_RESULTS)
+    newest = max((int(t["id"]) for t in tweets
+                  if str(t.get("id", "")).isdigit()), default=0)
+    print(f"No stored state. Seeding last_seen to {newest} without posting.",
+          flush=True)
+    set_last_seen(newest)
 
-    last_seen_int = int(last_seen)
-    max_seen = last_seen_int
+
+def main():
+    last_seen_int = get_last_seen()
 
     try:
+        if last_seen_int is None:
+            # First run, or the Actions cache expired. Starting from zero would
+            # treat the whole timeline as new and flood the channel.
+            seed_last_seen()
+            return 0
+
         tweets = get_tweets(since_id=last_seen_int)
     except RateLimited as e:
         # Leave last_seen untouched; since_id makes the next run resume here.
         print(f"{e}. Skipping this run.", flush=True)
-        return
+        return 0
+
+    max_seen = last_seen_int
 
     # Sort tweets by ID so they are oldest → newest because X API doesn't guarantee order
     tweets = sorted((t for t in tweets if str(t.get("id", "")).isdigit()),
@@ -222,8 +259,9 @@ def main():
 
     # Update last_seen once per run
     print(f"Updating last_seen to {max_seen}", flush=True)
-    set_last_seen(str(max_seen))
+    set_last_seen(max_seen)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
