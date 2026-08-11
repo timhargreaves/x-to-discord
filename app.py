@@ -17,6 +17,7 @@ USER_ID = os.getenv("X_USER_ID")  # numeric ID of target account
 API_BASE = "https://api.twitter.com/2"
 HTTP_TIMEOUT = 15  # seconds, applied to connect and read
 MAX_RESULTS = 100  # API accepts 5..100
+DISCORD_LIMIT = 2000  # max characters in a webhook message
 
 if not all([BEARER, DISCORD_WEBHOOK, USER_ID]):
     raise RuntimeError("Missing required environment variables")
@@ -125,16 +126,53 @@ def get_tweets(since_id=None, max_results=MAX_RESULTS):
 
 
 def format_tweet(tweet):
-    urls = tweet.get("entities", {}).get("urls", [])
-    if urls:
-        return urls[0].get("expanded_url", tweet.get("text", ""))
-    return tweet.get("text", "")
+    """Prefer the tweet's long URL so Discord renders a single embed."""
+    for url in tweet.get("entities", {}).get("urls", []):
+        expanded = url.get("expanded_url", "")
+        # Media and quoted tweets expand to the tweet itself, which adds nothing.
+        if expanded and "/status/" not in expanded:
+            return expanded
+
+    text = tweet.get("text", "")
+    if len(text) > DISCORD_LIMIT:
+        return text[:DISCORD_LIMIT - 1] + "…"
+    return text
+
+
+class PermanentPostError(Exception):
+    """Discord rejected the message; retrying it will not help."""
+
 
 def post_to_discord(message):
-    """Send a message to Discord via webhook."""
-    r = requests.post(DISCORD_WEBHOOK, json={"content": message})
-    if r.status_code >= 400:
-        print(f"Discord post failed: {r.status_code} {r.text}", flush=True)
+    """Send a message to Discord. Returns True once delivered."""
+    for i in range(3):
+        try:
+            r = requests.post(DISCORD_WEBHOOK, json={"content": message},
+                              timeout=HTTP_TIMEOUT)
+        except requests.RequestException as e:
+            print(f"Discord network error: {e}", flush=True)
+            time.sleep(2 ** i)
+            continue
+
+        if r.status_code in (200, 204):
+            return True
+
+        if r.status_code == 429:
+            try:
+                wait = float(r.json().get("retry_after", 5))
+            except ValueError:
+                wait = 5.0
+            print(f"Discord rate limited, waiting {wait:.1f}s", flush=True)
+            time.sleep(min(wait, 30))
+            continue
+
+        if r.status_code >= 500:
+            time.sleep(2 ** i)
+            continue
+
+        raise PermanentPostError(f"{r.status_code} {r.text[:300]}")
+
+    return False
 
 
 def main():
@@ -153,7 +191,8 @@ def main():
         return
 
     # Sort tweets by ID so they are oldest → newest because X API doesn't guarantee order
-    tweets.sort(key=lambda t: int(t["id"]))
+    tweets = sorted((t for t in tweets if str(t.get("id", "")).isdigit()),
+                    key=lambda t: int(t["id"]))
 
     for tweet in tweets:
         tid = int(tweet["id"])
@@ -165,13 +204,21 @@ def main():
 
         # Keyword match → post to Discord
         if REGEX.search(text):
-            expanded = format_tweet(tweet)
-            post_to_discord(expanded)
+            try:
+                delivered = post_to_discord(format_tweet(tweet))
+            except PermanentPostError as e:
+                print(f"Tweet {tid} is undeliverable, skipping: {e}", flush=True)
+                delivered = True
+
+            if not delivered:
+                # Stop below this tweet so the next run retries it.
+                print(f"Delivery failed for Tweet ID {tid}, stopping", flush=True)
+                break
+
             print(f"Matched keyword in Tweet ID {tid}", flush=True)
 
-        # Advance pointer
-        if tid > max_seen:
-            max_seen = tid
+        # Advance pointer only once the tweet is accounted for
+        max_seen = tid
 
     # Update last_seen once per run
     print(f"Updating last_seen to {max_seen}", flush=True)
