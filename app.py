@@ -184,7 +184,7 @@ def post_to_discord(message):
         if r.status_code == 429:
             try:
                 wait = float(r.json().get("retry_after", 5))
-            except ValueError:
+            except (ValueError, TypeError, AttributeError):
                 wait = 5.0
             print(f"Discord rate limited, waiting {wait:.1f}s", flush=True)
             time.sleep(min(wait, 30))
@@ -204,6 +204,11 @@ def seed_last_seen():
     tweets = get_tweets(max_results=SEED_RESULTS)
     newest = max((int(t["id"]) for t in tweets
                   if str(t.get("id", "")).isdigit()), default=0)
+    if not newest:
+        # Storing 0 would read back as "no watermark" and post the next page
+        # in full. Leave the state unset so the next run seeds again.
+        print("No tweets returned, leaving last_seen unset.", flush=True)
+        return
     print(f"No stored state. Seeding last_seen to {newest} without posting.",
           flush=True)
     set_last_seen(newest)
